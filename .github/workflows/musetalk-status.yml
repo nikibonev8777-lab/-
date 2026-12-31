@@ -13,14 +13,15 @@ jobs:
   status:
     runs-on: ubuntu-latest
     steps:
-      - name: Query public Space status
+      - name: Query MuseTalk queue and public Space
         run: |
           python - <<'PY'
           import requests, json, time
           base = "https://banao-tech-musetalk-avatar.hf.space"
           s = requests.Session()
-          for endpoint in ("/config", "/queue/status"):
-              r = s.get(base + endpoint, timeout=30)
-              print("ENDPOINT",endpoint,"STATUS",r.status_code)
-              print(r.text[:6000])
+          cfg=s.get(base+"/config",timeout=30).json()
+          print("SPACE",cfg.get("title"),"VERSION",cfg.get("version"))
+          for endpoint in ("/queue/status",):
+              r=s.get(base+endpoint,timeout=30)
+              print("QUEUE_STATUS",r.status_code,r.text[:3000])
           PY
