@@ -1,0 +1,26 @@
+name: MuseTalk queue status
+
+on:
+  push:
+    paths:
+      - '.github/workflows/musetalk-status.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Query public Space status
+        run: |
+          python - <<'PY'
+          import requests, json, time
+          base = "https://banao-tech-musetalk-avatar.hf.space"
+          s = requests.Session()
+          for endpoint in ("/config", "/queue/status"):
+              r = s.get(base + endpoint, timeout=30)
+              print("ENDPOINT",endpoint,"STATUS",r.status_code)
+              print(r.text[:6000])
+          PY
