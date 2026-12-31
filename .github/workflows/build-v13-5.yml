@@ -83,7 +83,8 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/package/DumichkiBG-V13.5-debug.apk"
           cp app/src/main/assets/videos/mama.mp4 "$GITHUB_WORKSPACE/package/DumichkiBG-V13.5-mama-demo.mp4"
           cp BUILD_REPORT_V13_5.txt "$GITHUB_WORKSPACE/package/BUILD_REPORT_V13_5.txt"
-          zip -qr "$GITHUB_WORKSPACE/package/DumichkiBG-V13.5-Source.zip" -C "$GITHUB_WORKSPACE/source" "$(basename "$ROOT")"
+          cd "$GITHUB_WORKSPACE/source"
+          zip -qr "$GITHUB_WORKSPACE/package/DumichkiBG-V13.5-Source.zip" "$(basename "$ROOT")"
           cd "$GITHUB_WORKSPACE/package"
           sha256sum * > SHA256SUMS.txt
 
