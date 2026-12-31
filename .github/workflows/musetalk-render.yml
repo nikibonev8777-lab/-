@@ -18,23 +18,34 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
-      - name: Install Gradio client
-        run: python -m pip install --upgrade gradio_client
-      - name: Test hidden preflight function
+      - name: Install inspection tools
+        run: python -m pip install --upgrade requests
+      - name: Test Gradio queue preflight without media
         run: |
           python - <<'PY'
-          import traceback
-          from gradio_client import Client
-          space = "banao-tech/musetalk-avatar"
-          client = Client(space, verbose=True)
-          print("Connected:", space)
-          print("Testing the no-input preflight callback (fn_index=0); no media is uploaded.")
-          try:
-              result = client.predict(fn_index=0)
-              print("PREFLIGHT_RESULT_BEGIN")
-              print(repr(result))
-              print("PREFLIGHT_RESULT_END")
-          except Exception:
-              traceback.print_exc()
-              raise
+          import json, uuid, requests, time
+          base = "https://banao-tech-musetalk-avatar.hf.space"
+          s = requests.Session()
+          cfg = s.get(base + "/config", timeout=30).json()
+          print("GRADIO_VERSION", cfg.get("version"))
+          print("APP_TITLE", cfg.get("title"))
+          sid = uuid.uuid4().hex[:16]
+          payload = {"data": [], "event_data": None, "fn_index": 0, "session_hash": sid, "trigger_id": 7}
+          r = s.post(base + "/queue/join", json=payload, timeout=30)
+          print("JOIN_STATUS", r.status_code, r.text[:2000])
+          r.raise_for_status()
+          event_id = r.json().get("event_id")
+          print("EVENT_ID", event_id)
+          with s.get(base + "/queue/data", params={"session_hash": sid}, stream=True, timeout=(30,120)) as stream:
+              for line in stream.iter_lines(decode_unicode=True):
+                  if not line or not line.startswith("data: "):
+                      continue
+                  raw = line[6:]
+                  print("QUEUE_EVENT", raw[:5000])
+                  try:
+                      msg=json.loads(raw)
+                      if msg.get("msg") in ("process_completed","unexpected_error","close_stream"):
+                          break
+                  except Exception:
+                      pass
           PY
