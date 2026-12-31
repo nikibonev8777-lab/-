@@ -1,4 +1,4 @@
-name: Free MuseTalk remote API check
+name: Free MuseTalk render test
 
 on:
   push:
@@ -10,42 +10,148 @@ permissions:
   contents: read
 
 jobs:
-  inspect-space:
+  render:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
-      - name: Install inspection tools
-        run: python -m pip install --upgrade requests
-      - name: Test Gradio queue preflight without media
+      - name: Checkout project
+        uses: actions/checkout@v4
+      - name: Install Bulgarian TTS and Python client
         run: |
+          sudo apt-get update
+          sudo apt-get install -y espeak-ng
+          python -m pip install --upgrade requests
+      - name: Create synthetic test inputs and render with MuseTalk
+        run: |
+          set -euo pipefail
+          mkdir -p output
           python - <<'PY'
-          import json, uuid, requests, time
+          import os, zipfile, glob, subprocess, json, uuid, time, requests, sys
+          from pathlib import Path
           base = "https://banao-tech-musetalk-avatar.hf.space"
-          s = requests.Session()
-          cfg = s.get(base + "/config", timeout=30).json()
-          print("GRADIO_VERSION", cfg.get("version"))
-          print("APP_TITLE", cfg.get("title"))
+          archives = glob.glob("*.zip")
+          if not archives:
+              raise SystemExit("No Android project archive found in repository checkout.")
+          face = None
+          for archive in archives:
+              try:
+                  with zipfile.ZipFile(archive) as z:
+                      matches = [n for n in z.namelist() if n.endswith("/app/src/main/assets/images/ai_girl_idle.jpg")]
+                      if matches:
+                          face = "/tmp/ai_girl_idle.jpg"
+                          with z.open(matches[0]) as src, open(face, "wb") as dst:
+                              dst.write(src.read())
+                          break
+              except zipfile.BadZipFile:
+                  continue
+          if not face or not os.path.exists(face):
+              raise SystemExit("Could not locate AI girl portrait in the existing V13.4 project archive.")
+          audio = "/tmp/voice_bg.wav"
+          subprocess.run(["espeak-ng","-v","bg","-s","118","-w",audio,"Мама. Мама."], check=True)
+          print("INPUT_FACE_BYTES", os.path.getsize(face))
+          print("INPUT_AUDIO_BYTES", os.path.getsize(audio))
+          session = requests.Session()
+          cfg = session.get(base + "/config", timeout=30)
+          cfg.raise_for_status()
+          config = cfg.json()
+          print("SPACE", config.get("title"), "GRADIO", config.get("version"))
+          # Upload only the generated avatar portrait from the public app archive and a machine-generated Bulgarian test phrase.
+          with open(face,"rb") as f1, open(audio,"rb") as f2:
+              up = session.post(base + "/upload", files=[
+                  ("files",("face.jpg",f1,"image/jpeg")),
+                  ("files",("voice.wav",f2,"audio/wav"))
+              ], timeout=120)
+          up.raise_for_status()
+          uploaded = up.json()
+          print("UPLOAD_RESULT", json.dumps(uploaded, ensure_ascii=False))
+          if not isinstance(uploaded,list) or len(uploaded) < 2:
+              raise SystemExit("Unexpected Gradio upload response.")
+          def filedata(path, name, mime, size):
+              return {"path":path,"url":None,"size":size,"orig_name":name,"mime_type":mime,
+                      "is_stream":False,"meta":{"_type":"gradio.FileData"}}
           sid = uuid.uuid4().hex[:16]
-          payload = {"data": [], "event_data": None, "fn_index": 0, "session_hash": sid, "trigger_id": 7}
-          r = s.post(base + "/queue/join", json=payload, timeout=30)
-          print("JOIN_STATUS", r.status_code, r.text[:2000])
-          r.raise_for_status()
-          event_id = r.json().get("event_id")
-          print("EVENT_ID", event_id)
-          with s.get(base + "/queue/data", params={"session_hash": sid}, stream=True, timeout=(30,120)) as stream:
+          payload = {
+              "data":[
+                  filedata(uploaded[0],"face.jpg","image/jpeg",os.path.getsize(face)),
+                  filedata(uploaded[1],"voice.wav","audio/wav",os.path.getsize(audio)),
+                  ""
+              ],
+              "event_data":None,
+              "fn_index":1,
+              "session_hash":sid,
+              "trigger_id":8
+          }
+          join = session.post(base + "/queue/join", json=payload, timeout=60)
+          print("JOIN_STATUS", join.status_code, join.text[:2000])
+          join.raise_for_status()
+          event_id = join.json().get("event_id")
+          print("GENERATION_EVENT", event_id)
+          completed = None
+          start = time.time()
+          with session.get(base + "/queue/data", params={"session_hash":sid}, stream=True, timeout=(30,900)) as stream:
               for line in stream.iter_lines(decode_unicode=True):
                   if not line or not line.startswith("data: "):
                       continue
-                  raw = line[6:]
-                  print("QUEUE_EVENT", raw[:5000])
                   try:
-                      msg=json.loads(raw)
-                      if msg.get("msg") in ("process_completed","unexpected_error","close_stream"):
-                          break
+                      msg=json.loads(line[6:])
                   except Exception:
-                      pass
+                      continue
+                  kind=msg.get("msg")
+                  if kind in ("estimation","process_starts","process_generating"):
+                      print("GENERATION_STATUS",json.dumps(msg,ensure_ascii=False)[:2000],flush=True)
+                  elif kind=="process_completed":
+                      completed=msg
+                      print("GENERATION_COMPLETED",json.dumps(msg,ensure_ascii=False)[:12000],flush=True)
+                      break
+                  elif kind in ("unexpected_error","close_stream","server_stopped"):
+                      print("GENERATION_ERROR",json.dumps(msg,ensure_ascii=False)[:5000],flush=True)
+                      if kind=="unexpected_error": raise RuntimeError(msg.get("message","MuseTalk queue failed"))
+                      break
+                  if time.time()-start > 780:
+                      raise TimeoutError("MuseTalk generation exceeded 13 minutes.")
+          if not completed or not completed.get("success"):
+              raise SystemExit("MuseTalk did not return a successful completed event.")
+          data = completed.get("output",{}).get("data",[])
+          if not data:
+              raise SystemExit("MuseTalk returned no output data.")
+          video_data = data[0]
+          if isinstance(video_data,dict) and "video" in video_data:
+              video_data=video_data["video"]
+          if not isinstance(video_data,dict):
+              raise SystemExit("Unexpected video output schema: "+repr(video_data)[:1000])
+          url = video_data.get("url")
+          path = video_data.get("path")
+          candidates=[]
+          if url:
+              candidates.append(url if url.startswith("http") else base+url)
+          if path and not url:
+              from urllib.parse import quote
+              candidates += [base+"/file="+quote(path,safe="/")]
+          saved=False
+          for candidate in candidates:
+              try:
+                  response=session.get(candidate,timeout=(30,300))
+                  print("VIDEO_DOWNLOAD",candidate,"STATUS",response.status_code,"BYTES",len(response.content))
+                  if response.ok and response.content[:4] == b"\x00\x00\x00\x18" or (response.ok and b"ftyp" in response.content[:32]):
+                      with open("output/mama_musetalk.mp4","wb") as f: f.write(response.content)
+                      saved=True
+                      break
+              except Exception as e:
+                  print("DOWNLOAD_CANDIDATE_ERROR",repr(e))
+          if not saved:
+              raise SystemExit("Could not download output MP4. Video object: "+json.dumps(video_data,ensure_ascii=False)[:3000])
+          with open("output/render-info.txt","w") as f:
+              f.write("MuseTalk remote render succeeded.\n")
+              f.write("Input: synthetic avatar image + espeak-ng Bulgarian phrase 'Мама. Мама.'\n")
+              f.write("Space: "+base+"\n")
+              f.write("Gradio version: "+str(config.get("version"))+"\n")
+              f.write("Video bytes: "+str(os.path.getsize("output/mama_musetalk.mp4"))+"\n")
+          print("FINAL_VIDEO",os.path.getsize("output/mama_musetalk.mp4"))
           PY
+      - name: Upload generated MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: DumichkiBG-MuseTalk-Test-Video
+          path: output/*
+          if-no-files-found: error
+          retention-days: 7
