@@ -1,0 +1,61 @@
+name: Create neural Bulgarian sample voice
+
+on:
+  push:
+    paths:
+      - '.github/workflows/neural-bg-tts.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install open Bulgarian TTS model
+        run: |
+          python -m pip install --upgrade pip numpy soundfile
+          python -m pip install "bgmtts3-fast @ https://huggingface.co/monydochev/bgmtts3-fast/resolve/main/bgmtts3_fast-0.2.0-py3-none-any.whl"
+      - name: Generate Bulgarian female voice and add repeat pause
+        run: |
+          python - <<'PY'
+          from bgmtts3_fast import TTS
+          import numpy as np
+          import soundfile as sf
+          from pathlib import Path
+          import json
+
+          output = Path("neural-output")
+          output.mkdir(exist_ok=True)
+          engine = TTS(small=True, threads=1)
+          phrase = "Мама."
+          samples = engine.synth(phrase, voice="woman2")
+          samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+          if samples.size < 1000:
+              raise RuntimeError("Bulgarian TTS returned too little audio.")
+          silence = np.zeros(int(24000 * 2.5), dtype=np.float32)
+          clip = np.concatenate([samples, silence])
+          sf.write(output / "mama_neural_bg.wav", clip, 24000, subtype="PCM_16")
+          (output / "voice-info.txt").write_text(
+              "Glas BG bgmtts3-fast / woman2\nText: Мама.\n"
+              "A 2.5-second silence follows the spoken word so a child can repeat it.\n"
+              "Voice model and samples: CC BY 4.0; Python package: MIT.\n"
+              "Attribution: Glas BG / BRAIN++ and model authors.\n",
+              encoding="utf-8"
+          )
+          print("AUDIO_SECONDS", len(clip)/24000, "VOICE_SECONDS", len(samples)/24000)
+          print("VOICE_WAV_BYTES", (output / "mama_neural_bg.wav").stat().st_size)
+          PY
+      - name: Upload neural Bulgarian audio
+        uses: actions/upload-artifact@v4
+        with:
+          name: DumichkiBG-Neural-Bulgarian-Voice
+          path: neural-output/*
+          if-no-files-found: error
+          retention-days: 7
