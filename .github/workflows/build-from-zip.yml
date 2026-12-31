@@ -50,6 +50,17 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Patch unsupported TTS settings intent
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILE="$PROJECT_DIR/app/src/main/java/bg/dumichki/app/MainActivity.java"
+          test -f "$FILE"
+          grep -q 'TextToSpeech.Engine.ACTION_TTS_SETTINGS' "$FILE"
+          sed -i 's/TextToSpeech\.Engine\.ACTION_TTS_SETTINGS/"com.android.settings.TTS_SETTINGS"/g' "$FILE"
+          ! grep -q 'TextToSpeech.Engine.ACTION_TTS_SETTINGS' "$FILE"
+          grep -n 'com.android.settings.TTS_SETTINGS' "$FILE"
+
       - name: Build debug APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: gradle --no-daemon :app:assembleDebug
