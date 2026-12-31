@@ -1,0 +1,321 @@
+name: Package Dumichki BG V13.5 talking-word APK
+
+on:
+  push:
+    paths:
+      - '.github/workflows/package-v13-5.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout project repository
+        uses: actions/checkout@v4
+
+      - name: Download the best available MuseTalk render (neural voice preferred)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPOSITORY: ${{ github.repository }}
+        run: |
+          python - <<'PY'
+          import os, time, requests, zipfile, io, json, sys
+          repo=os.environ["GH_REPOSITORY"]
+          token=os.environ["GH_TOKEN"]
+          headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"}
+          options=[
+            (52960583812,"DumichkiBG-MuseTalk-Neural-Video"),
+            (52958951847,"DumichkiBG-MuseTalk-Test-Video"),
+          ]
+          session=requests.Session()
+          session.headers.update(headers)
+          chosen=None
+          for run_id,artifact_name in options:
+              deadline=time.time()+(12*60 if run_id==52960583812 else 90)
+              while time.time()<deadline:
+                  response=session.get(f"https://api.github.com/repos/{repo}/actions/runs/{run_id}",timeout=30)
+                  response.raise_for_status()
+                  run=response.json()
+                  print("RENDER_RUN",run_id,run.get("status"),run.get("conclusion"),flush=True)
+                  if run.get("status")=="completed":
+                      if run.get("conclusion")!="success":
+                          print("RENDER_FAILED",run_id,run.get("conclusion"))
+                          break
+                      for retry in range(3):
+                          ar=session.get(f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts",timeout=30)
+                          ar.raise_for_status()
+                          artifacts=ar.json().get("artifacts",[])
+                          match=next((a for a in artifacts if a.get("name")==artifact_name and not a.get("expired")),None)
+                          if match:
+                              downloaded=session.get(match["archive_download_url"],timeout=(30,300))
+                              downloaded.raise_for_status()
+                              with zipfile.ZipFile(io.BytesIO(downloaded.content)) as z:
+                                  members=[n for n in z.namelist() if n.endswith(".mp4")]
+                                  if not members: raise RuntimeError("The MuseTalk artifact has no MP4.")
+                                  os.makedirs("render",exist_ok=True)
+                                  with z.open(members[0]) as src, open("render/mama_musetalk.mp4","wb") as dst:
+                                      dst.write(src.read())
+                                  info=next((n for n in z.namelist() if n.endswith("render-info.txt")),None)
+                                  if info:
+                                      with z.open(info) as src, open("render/render-info.txt","wb") as dst: dst.write(src.read())
+                              chosen=(run_id,artifact_name,match.get("id"))
+                              break
+                          time.sleep(5)
+                      if chosen: break
+                      print("ARTIFACT_NOT_VISIBLE_YET",artifact_name)
+                      break
+                  time.sleep(15)
+              if chosen: break
+          if not chosen:
+              raise SystemExit("Neither the neural MuseTalk render nor the verified fallback artifact became available.")
+          with open("render/selected-render.json","w") as f:
+              json.dump({"run_id":chosen[0],"artifact":chosen[1],"artifact_id":chosen[2]},f)
+          print("SELECTED_RENDER",chosen)
+          print("VIDEO_BYTES",os.path.getsize("render/mama_musetalk.mp4"))
+          PY
+
+      - name: Prepare V13.5 project with bundled video and repeat prompt
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import zipfile, shutil, re, json, subprocess
+
+          archives = list(Path(".").glob("*TTSfix.zip"))
+          if not archives:
+              raise SystemExit("V13.4 TTS-fixed source archive was not found in the repository.")
+          work = Path("build-work")
+          work.mkdir(exist_ok=True)
+          with zipfile.ZipFile(archives[0]) as z:
+              z.extractall(work)
+
+          videos = list(Path("render").glob("*.mp4"))
+          if not videos:
+              raise SystemExit("MuseTalk MP4 was not downloaded.")
+          html_path = next(work.rglob("app/src/main/assets/index.html"))
+          root = html_path.parents[4]
+          video_dir = root / "app/src/main/assets/videos"
+          video_dir.mkdir(parents=True, exist_ok=True)
+          target_video = video_dir / "mama.mp4"
+          subprocess.run([
+              "ffmpeg","-y","-i",str(videos[0]),
+              "-vf","scale=576:720:flags=lanczos",
+              "-c:v","libx264","-preset","slow","-crf","18",
+              "-c:a","aac","-b:a","128k","-movflags","+faststart",
+              str(target_video)
+          ],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+
+          html = html_path.read_text(encoding="utf-8")
+          if "BUNDLED_WORD_VIDEOS" not in html:
+              start = html.index("async function loadWordVideo(word){")
+              end = html.index("\nasync function deleteWordVideo()", start)
+              replacement = r"""
+          const BUNDLED_WORD_VIDEOS=Object.freeze({'мама':'videos/mama.mp4'});
+          function showBundledWordVideo(word,video,empty,note,token){
+            const src=BUNDLED_WORD_VIDEOS[word];
+            if(!src||token!==videoLoadToken||!video.isConnected)return false;
+            video.src=src;video.hidden=false;video.load();
+            if(empty)empty.hidden=true;
+            const removeButton=document.getElementById('deleteWordVideoBtn');
+            if(removeButton)removeButton.hidden=true;
+            if(note)note.textContent='AI видеоклип за „'+word+'“. Натисни ▶ или „Кажи“, за да го гледаш и чуеш.';
+            return true;
+          }
+          async function loadWordVideo(word){
+            let token=++videoLoadToken,video=document.getElementById('wordVideo'),empty=document.getElementById('videoEmpty'),note=document.getElementById('videoNote');
+            if(!video)return;
+            if(currentVideoUrl){URL.revokeObjectURL(currentVideoUrl);currentVideoUrl=null;}
+            video.pause();video.removeAttribute('src');video.load();video.hidden=true;
+            if(empty)empty.hidden=false;
+            let removeButton=document.getElementById('deleteWordVideoBtn');if(removeButton)removeButton.hidden=true;
+            if(note)note.textContent='Проверявам за видеоклип към тази дума…';
+            try{
+              let db=await openVideoDB(),tx=db.transaction(VIDEO_STORE,'readonly'),req=tx.objectStore(VIDEO_STORE).get(word);
+              req.onsuccess=()=>{
+                let blob=req.result;db.close();
+                if(token!==videoLoadToken||!video.isConnected)return;
+                if(blob){
+                  currentVideoUrl=URL.createObjectURL(blob);video.src=currentVideoUrl;video.hidden=false;video.load();
+                  if(empty)empty.hidden=true;
+                  let btn=document.getElementById('deleteWordVideoBtn');if(btn)btn.hidden=false;
+                  if(note)note.textContent='Запис за „'+word+'“. Натисни ▶, за да го гледаш.';
+                  return;
+                }
+                if(!showBundledWordVideo(word,video,empty,note,token)&&note)note.textContent='Няма запис за тази дума. Родителят може да запише или избере видео.';
+              };
+              req.onerror=()=>{
+                db.close();
+                if(token===videoLoadToken&&!showBundledWordVideo(word,video,empty,note,token)&&note)note.textContent='Не успях да заредя видеоклипа.';
+              };
+            }catch(e){
+              if(token===videoLoadToken&&!showBundledWordVideo(word,video,empty,note,token)&&note)note.textContent='Паметта за видеа не е достъпна. Можеш да използваш урока без видео.';
+            }
+          }
+          """
+              html = html[:start] + replacement.strip() + html[end:]
+          old_say = "function sayCurrent(){if(current===null)return;say(data[current].items[idx][0]);}"
+          new_say = """function sayCurrent(){if(current===null)return;let word=data[current].items[idx][0],video=document.getElementById('wordVideo');if(BUNDLED_WORD_VIDEOS[word]&&video&&!video.hidden&&video.src){try{video.pause();video.currentTime=0;let p=video.play();if(p&&p.catch)p.catch(()=>say(word));return;}catch(e){say(word);return;}}say(word);}"""
+          if old_say in html:
+              html = html.replace(old_say,new_say,1)
+          elif "video.play()" not in html:
+              raise SystemExit("Could not integrate video playback into sayCurrent().")
+          html = html.replace(
+              "Натисни бутона и ме чуй как произнасям думата.",
+              "Натисни бутона, за да чуеш и видиш как се произнася думата."
+          )
+          html = html.replace(
+              "Видеоклипове не са включени предварително — добавяйте само записи с разрешение от родител/настойник.",
+              "Включен е AI демонстрационен клип за „мама“. За останалите думи родителят може да добавя разрешени клипове."
+          )
+          html = html.replace(
+              "Когато родителят добави разрешен видеоклип, той ще се показва към съответната дума.",
+              "Към думата „мама“ има AI демонстрационен клип. За останалите думи родителят може да добавя разрешени видеа."
+          )
+          html_path.write_text(html, encoding="utf-8")
+
+          gradle_path = root / "app/build.gradle"
+          gradle = gradle_path.read_text(encoding="utf-8")
+          gradle = gradle.replace("versionCode 15","versionCode 16").replace("versionName '2.5'","versionName '2.6'")
+          gradle_path.write_text(gradle, encoding="utf-8")
+
+          test_path = root / "scripts/test-project.js"
+          test = test_path.read_text(encoding="utf-8")
+          test = test.replace("versionCode 15","versionCode 16").replace("versionName '2.5'","versionName '2.6'")
+          test = test.replace("версия 2.5 / versionCode 15","версия 2.6 / versionCode 16")
+          marker = "assert(html.includes('storeWordVideoForWord(blob,word)'), 'Записът не се свързва със съответната дума.');"
+          if "'мама':'videos/mama.mp4'" not in test:
+              test = test.replace(marker, marker + "\nassert(html.includes(\"'мама':'videos/mama.mp4'\"), 'Липсва вграденият AI клип за мама.');\nassert(html.includes('video.play()'), 'Бутонът Кажи не стартира видеото.');")
+          test_path.write_text(test, encoding="utf-8")
+
+          readme = root / "README_BG.txt"
+          readme.write_text("""ДУМИЧКИ BG — ПРОЕКТ V13.5
+Версия на Android пакета: 2.6 (versionCode 16)
+
+НОВО
+- Вграден е AI lip-sync видеоклип към думата „мама“.
+- При натискане на „Кажи“ видеото възпроизвежда думата с аудио.
+- След произнасянето има пауза за повторение на детето.
+- Родителски видеозапис, ако има такъв за същата дума, има приоритет над вградения клип.
+- За останалите 154 думи е запазен българският Android TTS и възможността родителят да добавя видеоклипове.
+
+ВАЖНО
+Това е синтетичен AI аватар, не реално заснето дете и не реален детски глас. MuseTalk синхронизира главно движението на устата и областта на лицето; видеото не съдържа сложни телесни движения или естествени жестове.
+
+Гласът в демонстрационния клип се генерира от отворения модел Glas BG bgmtts3-fast (глас woman2). Гласовият модел и примерите са CC BY 4.0; Python пакетът е MIT. Посочване: Glas BG / BRAIN++ и авторите на модела. MuseTalk проектът е MIT.
+
+ЗАПАЗЕНА ФУНКЦИОНАЛНОСТ
+- 9 категории и 155 думи.
+- Android TTS и опит за повторение с микрофон.
+- Запис на видео и звук до 15 секунди.
+- Избор, преглед и изтриване на локален клип.
+- Локално съхранение чрез IndexedDB.
+
+НЕ Е ВКЛЮЧЕНО
+- Видеоклипове за всички 155 думи.
+- Физически тест на Motorola Edge 60 Pro.
+
+За тестове: node scripts/test-project.js
+APK: app/build/outputs/apk/debug/app-debug.apk
+""",encoding="utf-8")
+
+          render_info = Path("render/render-info.txt").read_text(encoding="utf-8",errors="replace") if Path("render/render-info.txt").exists() else ""
+          if "Glas BG" in render_info:
+              voice_description = "Glas BG bgmtts3-fast woman2; 2.5-second repeat pause"
+          else:
+              voice_description = "eSpeak NG Bulgarian synthetic voice; initial technical sample"
+          report = f"""ДУМИЧКИ BG — ТЕХНИЧЕСКИ ОТЧЕТ V13.5
+Android versionName 2.6 / versionCode 16
+
+НОВО
+1. Вграден AI lip-sync клип към думата „мама“: app/src/main/assets/videos/mama.mp4.
+2. Бутонът „Кажи“ стартира видеото и оригиналния звук.
+3. След произнасянето има 2.5-секундна пауза за повторение, когато се използва финалният Glas BG аудиозапис.
+4. Записан от родител клип към думата има приоритет над вградения клип.
+5. За останалите думи е запазен Android TTS и локалното добавяне на видеоклипове.
+
+ГЛАС
+{voice_description}
+Моделът Glas BG bgmtts3-fast е CC BY 4.0 за voice model/samples; Python package MIT. Attribution: Glas BG / BRAIN++ and model authors.
+
+ОГРАНИЧЕНИЯ
+- Вграден е само един демонстрационен клип за „мама“, не 155 видеа.
+- Аватарът е синтетичен AI образ, не реално заснето дете.
+- MuseTalk синхронизира основно устата и част от лицевата област; няма цялостна естествена сценична анимация.
+- Изходът на безплатната общностна демо среда е ниска резолюция, 288×360 px; файлът е мащабиран до 576×720 px за Android показване, без да се добавя нова детайлност.
+- Не е извършен физически тест на Motorola Edge 60 Pro.
+
+ЗАПАЗЕНА ФУНКЦИОНАЛНОСТ
+- 9 категории и 155 думи.
+- Android Text-to-Speech.
+- Микрофон за повторение.
+- Видео/аудио запис до 15 секунди, IndexedDB, избор и изтриване на локален клип.
+"""
+          (root / "BUILD_REPORT_V13_5.txt").write_text(report,encoding="utf-8")
+          old_report=root / "BUILD_REPORT_V13_4.txt"
+          if old_report.exists(): old_report.unlink()
+          (video_dir / "README_BG.txt").write_text("""ВГРАДЕНО ВИДЕО
+mama.mp4 — AI lip-sync демонстрация за „мама“.
+Аватарът е синтетичен. Гласът в клипа е синтезиран с Glas BG bgmtts3-fast woman2 (CC BY 4.0; attribution: Glas BG / BRAIN++ and model authors). MuseTalk project: MIT.
+Клипът включва пауза за повторение след произнасяне на думата.
+За другите думи родителят може да добавя само клипове с необходимите разрешения.
+""",encoding="utf-8")
+          print("PROJECT_ROOT",root)
+          print("VIDEO_BYTES",target_video.stat().st_size)
+          print("VIDEO_INFO",subprocess.run(["ffprobe","-v","error","-show_entries","format=duration:stream=width,height,avg_frame_rate","-of","json",str(target_video)],capture_output=True,text=True,check=True).stdout)
+          PY
+
+      - name: Check JavaScript syntax and run app tests
+        run: |
+          ROOT="$(find build-work -path '*/app/src/main/assets/index.html' -print -quit | sed 's#/app/src/main/assets/index.html##')"
+          python3 - "$ROOT" <<'PY'
+          from pathlib import Path
+          import re, sys
+          root=Path(sys.argv[1])
+          html=(root/'app/src/main/assets/index.html').read_text(encoding='utf-8')
+          scripts=re.findall(r'<script>(.*?)</script>',html,re.S)
+          if not scripts: raise SystemExit('No inline application JavaScript found.')
+          Path('/tmp/dumichki-inline.js').write_text('\n'.join(scripts),encoding='utf-8')
+          PY
+          node --check /tmp/dumichki-inline.js
+          node "$ROOT/scripts/test-project.js"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android 35 platform and build tools
+        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+
+      - name: Build V13.5 debug APK and source package
+        run: |
+          ROOT="$(find build-work -path '*/app/src/main/assets/index.html' -print -quit | sed 's#/app/src/main/assets/index.html##')"
+          cd "$ROOT"
+          gradle --no-daemon :app:assembleDebug
+          mkdir -p "$GITHUB_WORKSPACE/package"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/package/DumichkiBG-V13.5-debug.apk"
+          cp app/src/main/assets/videos/mama.mp4 "$GITHUB_WORKSPACE/package/DumichkiBG-V13.5-mama-demo.mp4"
+          cp BUILD_REPORT_V13_5.txt "$GITHUB_WORKSPACE/package/BUILD_REPORT_V13_5.txt"
+          cd "$(dirname "$ROOT")"
+          zip -qr "$GITHUB_WORKSPACE/package/DumichkiBG-V13.5-Source.zip" "$(basename "$ROOT")"
+
+      - name: Upload V13.5 APK, source and demo video
+        uses: actions/upload-artifact@v4
+        with:
+          name: DumichkiBG-V13.5-Package
+          path: package/*
+          if-no-files-found: error
+          retention-days: 14
