@@ -1,0 +1,165 @@
+name: Free MuseTalk neural Bulgarian render
+
+on:
+  push:
+    paths:
+      - '.github/workflows/musetalk-neural-render.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+      - name: Download neural Bulgarian audio
+        uses: actions/download-artifact@v4
+        with:
+          name: DumichkiBG-Neural-Bulgarian-Voice
+          path: neural-input/
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          run-id: 52960290838
+
+      - name: Install Python client
+        run: python -m pip install --upgrade requests
+      - name: Create synthetic test inputs and render with MuseTalk
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          python - <<'PY'
+          import os, zipfile, glob, subprocess, json, uuid, time, requests, sys
+          from pathlib import Path
+          base = "https://banao-tech-musetalk-avatar.hf.space"
+          archives = glob.glob("*.zip")
+          if not archives:
+              raise SystemExit("No Android project archive found in repository checkout.")
+          face = None
+          for archive in archives:
+              try:
+                  with zipfile.ZipFile(archive) as z:
+                      matches = [n for n in z.namelist() if n.endswith("/app/src/main/assets/images/ai_girl_idle.jpg")]
+                      if matches:
+                          face = "/tmp/ai_girl_idle.jpg"
+                          with z.open(matches[0]) as src, open(face, "wb") as dst:
+                              dst.write(src.read())
+                          break
+              except zipfile.BadZipFile:
+                  continue
+          if not face or not os.path.exists(face):
+              raise SystemExit("Could not locate AI girl portrait in the existing V13.4 project archive.")
+          audio = "neural-input/mama_neural_bg.wav"
+          if not os.path.exists(audio):
+              raise SystemExit("Neural Bulgarian TTS audio artifact was not found.")
+          print("INPUT_FACE_BYTES", os.path.getsize(face))
+          print("INPUT_AUDIO_BYTES", os.path.getsize(audio))
+          print("AUDIO_SOURCE", "Glas BG bgmtts3-fast woman2; 2.5-second repeat pause")
+          session = requests.Session()
+          cfg = session.get(base + "/config", timeout=30)
+          cfg.raise_for_status()
+          config = cfg.json()
+          print("SPACE", config.get("title"), "GRADIO", config.get("version"))
+          # Upload only the generated avatar portrait from the public app archive and a machine-generated Bulgarian test phrase.
+          with open(face,"rb") as f1, open(audio,"rb") as f2:
+              up = session.post(base + "/upload", files=[
+                  ("files",("face.jpg",f1,"image/jpeg")),
+                  ("files",("voice.wav",f2,"audio/wav"))
+              ], timeout=120)
+          up.raise_for_status()
+          uploaded = up.json()
+          print("UPLOAD_RESULT", json.dumps(uploaded, ensure_ascii=False))
+          if not isinstance(uploaded,list) or len(uploaded) < 2:
+              raise SystemExit("Unexpected Gradio upload response.")
+          def filedata(path, name, mime, size):
+              return {"path":path,"url":None,"size":size,"orig_name":name,"mime_type":mime,
+                      "is_stream":False,"meta":{"_type":"gradio.FileData"}}
+          sid = uuid.uuid4().hex[:16]
+          payload = {
+              "data":[
+                  filedata(uploaded[0],"face.jpg","image/jpeg",os.path.getsize(face)),
+                  filedata(uploaded[1],"voice.wav","audio/wav",os.path.getsize(audio)),
+                  ""
+              ],
+              "event_data":None,
+              "fn_index":1,
+              "session_hash":sid,
+              "trigger_id":8
+          }
+          join = session.post(base + "/queue/join", json=payload, timeout=60)
+          print("JOIN_STATUS", join.status_code, join.text[:2000])
+          join.raise_for_status()
+          event_id = join.json().get("event_id")
+          print("GENERATION_EVENT", event_id)
+          completed = None
+          start = time.time()
+          with session.get(base + "/queue/data", params={"session_hash":sid}, stream=True, timeout=(30,900)) as stream:
+              for line in stream.iter_lines(decode_unicode=True):
+                  if not line or not line.startswith("data: "):
+                      continue
+                  try:
+                      msg=json.loads(line[6:])
+                  except Exception:
+                      continue
+                  kind=msg.get("msg")
+                  if kind in ("estimation","process_starts","process_generating"):
+                      print("GENERATION_STATUS",json.dumps(msg,ensure_ascii=False)[:2000],flush=True)
+                  elif kind=="process_completed":
+                      completed=msg
+                      print("GENERATION_COMPLETED",json.dumps(msg,ensure_ascii=False)[:12000],flush=True)
+                      break
+                  elif kind in ("unexpected_error","close_stream","server_stopped"):
+                      print("GENERATION_ERROR",json.dumps(msg,ensure_ascii=False)[:5000],flush=True)
+                      if kind=="unexpected_error": raise RuntimeError(msg.get("message","MuseTalk queue failed"))
+                      break
+                  if time.time()-start > 780:
+                      raise TimeoutError("MuseTalk generation exceeded 13 minutes.")
+          if not completed or not completed.get("success"):
+              raise SystemExit("MuseTalk did not return a successful completed event.")
+          data = completed.get("output",{}).get("data",[])
+          if not data:
+              raise SystemExit("MuseTalk returned no output data.")
+          video_data = data[0]
+          if isinstance(video_data,dict) and "video" in video_data:
+              video_data=video_data["video"]
+          if not isinstance(video_data,dict):
+              raise SystemExit("Unexpected video output schema: "+repr(video_data)[:1000])
+          url = video_data.get("url")
+          path = video_data.get("path")
+          candidates=[]
+          if url:
+              candidates.append(url if url.startswith("http") else base+url)
+          if path and not url:
+              from urllib.parse import quote
+              candidates += [base+"/file="+quote(path,safe="/")]
+          saved=False
+          for candidate in candidates:
+              try:
+                  response=session.get(candidate,timeout=(30,300))
+                  print("VIDEO_DOWNLOAD",candidate,"STATUS",response.status_code,"BYTES",len(response.content))
+                  if response.ok and response.content[:4] == b"\x00\x00\x00\x18" or (response.ok and b"ftyp" in response.content[:32]):
+                      with open("output/mama_musetalk.mp4","wb") as f: f.write(response.content)
+                      saved=True
+                      break
+              except Exception as e:
+                  print("DOWNLOAD_CANDIDATE_ERROR",repr(e))
+          if not saved:
+              raise SystemExit("Could not download output MP4. Video object: "+json.dumps(video_data,ensure_ascii=False)[:3000])
+          with open("output/render-info.txt","w") as f:
+              f.write("MuseTalk remote render succeeded.\n")
+              f.write("Input: synthetic avatar image + Glas BG bgmtts3-fast Bulgarian female voice 'Мама.' with 2.5-second repeat pause.\n")
+              f.write("Space: "+base+"\n")
+              f.write("Gradio version: "+str(config.get("version"))+"\n")
+              f.write("Video bytes: "+str(os.path.getsize("output/mama_musetalk.mp4"))+"\n")
+          print("FINAL_VIDEO",os.path.getsize("output/mama_musetalk.mp4"))
+          PY
+      - name: Upload generated MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: DumichkiBG-MuseTalk-Neural-Video
+          path: output/*
+          if-no-files-found: error
+          retention-days: 7
