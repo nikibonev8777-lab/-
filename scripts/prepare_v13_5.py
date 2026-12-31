@@ -90,6 +90,15 @@ html = html.replace(
 )
 html_path.write_text(html, encoding="utf-8")
 
+
+java_path = root / "app/src/main/java/bg/dumichki/app/MainActivity.java"
+java_source = java_path.read_text(encoding="utf-8")
+java_source = java_source.replace(
+    "TextToSpeech.Engine.ACTION_TTS_SETTINGS",
+    '"com.android.settings.TTS_SETTINGS"'
+)
+java_path.write_text(java_source, encoding="utf-8")
+
 gradle_path = root / "app/build.gradle"
 gradle = gradle_path.read_text(encoding="utf-8")
 gradle = gradle.replace("versionCode 15", "versionCode 16")
