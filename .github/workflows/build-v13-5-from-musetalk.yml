@@ -131,7 +131,7 @@ jobs:
           test_path = root / "scripts/test-project.js"
           test = test_path.read_text(encoding="utf-8")
           test = test.replace("versionCode 15", "versionCode 16").replace("versionName '2.5'", "versionName '2.6'")
-          test = test.replace("версия 2.5 / versionCode 15", "версия 2.6 / versionCode 16")
+          test = test.replace("версия 2.5 / versionCode 16", "версия 2.6 / versionCode 16")
           test = test.replace(
               "assert(html.includes('storeWordVideoForWord(blob,word)'), 'Записът не се свързва със съответната дума.');",
               "assert(html.includes('storeWordVideoForWord(blob,word)'), 'Записът не се свързва със съответната дума.');\nassert(html.includes(\"'мама':'videos/mama.mp4'\"), 'Липсва вграденият AI клип за думата мама.');\nassert(html.includes('video.play()'), 'Бутонът „Кажи“ не стартира видеото за мама.');"
