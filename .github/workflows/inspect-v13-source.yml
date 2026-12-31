@@ -1,0 +1,28 @@
+name: Inspect Dumichki BG source before patch
+
+on:
+  push:
+    paths:
+      - '.github/workflows/inspect-v13-source.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract exact source archive and inspect integration points
+        run: |
+          set -euo pipefail
+          mkdir source
+          unzip -q "DumichkiBG_Android_Projekt_V13_4(1).zip" -d source
+          ROOT="$(find source -path '*/app/src/main/assets/index.html' -print -quit | sed 's#/app/src/main/assets/index.html##')"
+          echo "PROJECT_ROOT=$ROOT"
+          echo "HTML_PATH=$ROOT/app/src/main/assets/index.html"
+          echo "--- video functions ---"
+          grep -n -E 'loadWordVideo|deleteWordVideo|sayCurrent|wordVideo|videoEmpty|videoNote' "$ROOT/app/src/main/assets/index.html" | head -80
+          echo "--- source tests version refs ---"
+          grep -n -E 'versionCode|versionName|storeWordVideoForWord|BUILD_REPORT|видеоклип|Видеоклипове' "$ROOT/app/build.gradle" "$ROOT/scripts/test-project.js" "$ROOT/README_BG.txt" 2>/dev/null | head -80 || true
