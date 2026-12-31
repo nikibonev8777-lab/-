@@ -1,0 +1,96 @@
+name: Build Dumichki BG V13.5 APK
+
+on:
+  push:
+    paths:
+      - '.github/workflows/build-v13-5.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Download successful neural MuseTalk video
+        uses: actions/download-artifact@v4
+        with:
+          name: DumichkiBG-MuseTalk-Neural-Video
+          path: render/
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          run-id: 52960583812
+
+      - name: Install media tools and extract source
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          mkdir source
+          unzip -q "DumichkiBG_Android_Projekt_V13_4(1).zip" -d source
+
+      - name: Prepare V13.5 project
+        run: python3 scripts/prepare_v13_5.py
+
+      - name: Validate JavaScript and app tests
+        run: |
+          ROOT="$(find source -path '*/app/src/main/assets/index.html' -print -quit | sed 's#/app/src/main/assets/index.html##')"
+          export ROOT
+          python3 - <<'PY'
+          from pathlib import Path
+          import os,re
+          root=Path(os.environ["ROOT"])
+          html=(root/"app/src/main/assets/index.html").read_text(encoding="utf-8")
+          scripts=re.findall(r'<script>(.*?)</script>',html,re.S)
+          if not scripts:
+              raise SystemExit("No inline JavaScript found.")
+          Path("/tmp/dumichki-inline.js").write_text("\n".join(scripts),encoding="utf-8")
+          PY
+          node --check /tmp/dumichki-inline.js
+          node "$ROOT/scripts/test-project.js"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+          accept-android-sdk-licenses: true
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build V13.5 APK and source bundle
+        run: |
+          ROOT="$(find source -path '*/app/src/main/assets/index.html' -print -quit | sed 's#/app/src/main/assets/index.html##')"
+          cd "$ROOT"
+          gradle --no-daemon :app:assembleDebug
+          mkdir -p "$GITHUB_WORKSPACE/package"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/package/DumichkiBG-V13.5-debug.apk"
+          cp app/src/main/assets/videos/mama.mp4 "$GITHUB_WORKSPACE/package/DumichkiBG-V13.5-mama-demo.mp4"
+          cp BUILD_REPORT_V13_5.txt "$GITHUB_WORKSPACE/package/BUILD_REPORT_V13_5.txt"
+          cd "$(dirname "$ROOT")"
+          zip -qr "$GITHUB_WORKSPACE/package/DumichkiBG-V13.5-Source.zip" "$(basename "$ROOT")"
+          cd "$GITHUB_WORKSPACE/package"
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Upload V13.5 package
+        uses: actions/upload-artifact@v4
+        with:
+          name: DumichkiBG-V13.5-Package
+          path: package/*
+          if-no-files-found: error
+          retention-days: 14
