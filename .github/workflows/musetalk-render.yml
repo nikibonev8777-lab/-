@@ -18,35 +18,23 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
-      - name: Install inspection tools
-        run: python -m pip install --upgrade gradio_client requests
-      - name: Inspect Gradio config and API
+      - name: Install Gradio client
+        run: python -m pip install --upgrade gradio_client
+      - name: Test hidden preflight function
         run: |
           python - <<'PY'
-          import json, requests, traceback
+          import traceback
           from gradio_client import Client
-          base = "https://banao-tech-musetalk-avatar.hf.space"
-          for path in ("/config", "/config/"):
-              try:
-                  r = requests.get(base + path, timeout=30)
-                  print("GET", path, "status", r.status_code, "type", r.headers.get("content-type"))
-                  if r.ok:
-                      cfg = r.json()
-                      print("CONFIG_KEYS", list(cfg.keys()))
-                      deps = cfg.get("dependencies", [])
-                      comps = cfg.get("components", [])
-                      print("COMPONENTS", json.dumps(comps, ensure_ascii=False)[:12000])
-                      print("DEPENDENCIES", json.dumps(deps, ensure_ascii=False)[:20000])
-                      break
-                  else:
-                      print(r.text[:3000])
-              except Exception:
-                  traceback.print_exc()
+          space = "banao-tech/musetalk-avatar"
+          client = Client(space, verbose=True)
+          print("Connected:", space)
+          print("Testing the no-input preflight callback (fn_index=0); no media is uploaded.")
           try:
-              client = Client("banao-tech/musetalk-avatar", verbose=True)
-              print("CLIENT_CONFIG_KEYS", list(getattr(client, "config", {}).keys()))
-              print("CLIENT_CONFIG_DEPENDENCIES", json.dumps(getattr(client, "config", {}).get("dependencies", []), ensure_ascii=False)[:20000])
-              client.view_api()
+              result = client.predict(fn_index=0)
+              print("PREFLIGHT_RESULT_BEGIN")
+              print(repr(result))
+              print("PREFLIGHT_RESULT_END")
           except Exception:
               traceback.print_exc()
+              raise
           PY
