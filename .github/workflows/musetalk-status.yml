@@ -1,4 +1,4 @@
-name: MuseTalk queue status
+name: MuseTalk queue and hardware status
 
 on:
   push:
@@ -13,15 +13,19 @@ jobs:
   status:
     runs-on: ubuntu-latest
     steps:
-      - name: Query MuseTalk queue and public Space
+      - name: Query Hugging Face hardware and queue
         run: |
           python - <<'PY'
-          import requests, json, time
-          base = "https://banao-tech-musetalk-avatar.hf.space"
-          s = requests.Session()
+          import requests, json
+          s=requests.Session()
+          meta=s.get("https://huggingface.co/api/spaces/banao-tech/musetalk-avatar",timeout=30)
+          print("SPACE_META_STATUS",meta.status_code)
+          if meta.ok:
+              d=meta.json()
+              print("SPACE_META",json.dumps({k:d.get(k) for k in ("id","sdk","runtime","gated","private","cardData","likes")},ensure_ascii=False,default=str)[:6000])
+          base="https://banao-tech-musetalk-avatar.hf.space"
           cfg=s.get(base+"/config",timeout=30).json()
           print("SPACE",cfg.get("title"),"VERSION",cfg.get("version"))
-          for endpoint in ("/queue/status",):
-              r=s.get(base+endpoint,timeout=30)
-              print("QUEUE_STATUS",r.status_code,r.text[:3000])
+          q=s.get(base+"/queue/status",timeout=30)
+          print("QUEUE_STATUS",q.status_code,q.text[:3000])
           PY
