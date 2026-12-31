@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - '.github/workflows/build-v13-5.yml'
+      - 'scripts/prepare_v13_5.py'
   workflow_dispatch:
 
 permissions:
